@@ -25,7 +25,7 @@ Flow (runs inside the Actions job):
 
 Required env: GEMINI_API_KEY, GITHUB_TOKEN, GITHUB_REPOSITORY, and the PR
 number (PR_NUMBER, or GITHUB_EVENT_PATH from the pull_request event).
-Optional env: REVIEW_SKILL (default "maktabah-review"), BASE_AGENT,
+Optional env: REVIEW_RULES, REVIEW_SKILL (default "maktabah-review"), BASE_AGENT,
 PERSIST=0 to disable follow-up memory, AGENT_GH=0 to remove the GitHub CLI
 from the sandbox, GITHUB_API_URL / GITHUB_SERVER_URL (set by Actions),
 DRY_RUN=1 to print findings instead of posting.
@@ -58,7 +58,12 @@ from schema import (
 
 BASE_AGENT = os.environ.get("BASE_AGENT", "antigravity-preview-09-2026")
 SKILLS_DIR = pathlib.Path(__file__).parent / "skills"
-REPO_RULES = pathlib.Path(__file__).resolve().parents[2] / ".github" / "PR-REVIEW-RULES.md"
+REPO_RULES = pathlib.Path(
+    os.environ.get(
+        "REVIEW_RULES",
+        pathlib.Path(__file__).resolve().parents[2] / ".github" / "PR-REVIEW-RULES.md",
+    )
+)
 SHIM_SOURCE = pathlib.Path(__file__).parent / "bin" / "gh-shim.sh"
 REPO_MOUNT = "/workspace/repo"
 GH_WRAPPER = "/workspace/bin/gh"

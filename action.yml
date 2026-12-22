@@ -1,0 +1,44 @@
+name: Antigravity PR Reviewer
+description: Review GitHub pull requests with the Antigravity managed agent.
+
+inputs:
+  gemini_api_key:
+    description: Gemini API key.
+    required: true
+  review_rules:
+    description: Path to review rules in the caller repository.
+    required: false
+    default: .github/PR-REVIEW-RULES.md
+  review_skill:
+    description: Review skill name.
+    required: false
+    default: maktabah-review
+  pr_number:
+    description: Pull request number.
+    required: true
+  base_agent:
+    description: Managed agent model name.
+    required: false
+    default: antigravity-preview-09-2026
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      with:
+        python-version: "3.12"
+
+    - name: Install reviewer dependencies
+      shell: bash
+      run: pip install --no-cache-dir -r "$GITHUB_ACTION_PATH/tools/pr-reviewer/requirements.txt"
+
+    - name: Review the pull request
+      shell: bash
+      run: python "$GITHUB_ACTION_PATH/tools/pr-reviewer/review_pr.py"
+      env:
+        GEMINI_API_KEY: ${{ inputs.gemini_api_key }}
+        GITHUB_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ inputs.pr_number }}
+        REVIEW_RULES: ${{ inputs.review_rules }}
+        REVIEW_SKILL: ${{ inputs.review_skill }}
+        BASE_AGENT: ${{ inputs.base_agent }}
