@@ -13,6 +13,10 @@ inputs:
     description: Review skill name.
     required: false
     default: maktabah-review
+  repo_guidance:
+    description: Path to repository guidance sent as AGENTS.md to the agent.
+    required: false
+    default: CLAUDE.md
   pr_number:
     description: Pull request number.
     required: true
@@ -41,4 +45,5 @@ runs:
         PR_NUMBER: ${{ inputs.pr_number }}
         REVIEW_RULES: ${{ inputs.review_rules }}
         REVIEW_SKILL: ${{ inputs.review_skill }}
+        REPO_GUIDANCE: ${{ inputs.repo_guidance }}
         BASE_AGENT: ${{ inputs.base_agent }}

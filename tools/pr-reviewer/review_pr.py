@@ -58,11 +58,14 @@ from schema import (
 
 BASE_AGENT = os.environ.get("BASE_AGENT", "antigravity-preview-09-2026")
 SKILLS_DIR = pathlib.Path(__file__).parent / "skills"
+DEFAULT_REPO_ROOT = pathlib.Path(
+    os.environ.get("GITHUB_WORKSPACE", pathlib.Path(__file__).resolve().parents[2])
+)
 REPO_RULES = pathlib.Path(
-    os.environ.get(
-        "REVIEW_RULES",
-        pathlib.Path(__file__).resolve().parents[2] / ".github" / "PR-REVIEW-RULES.md",
-    )
+    os.environ.get("REVIEW_RULES", DEFAULT_REPO_ROOT / ".github" / "PR-REVIEW-RULES.md")
+)
+REPO_GUIDANCE = pathlib.Path(
+    os.environ.get("REPO_GUIDANCE", DEFAULT_REPO_ROOT / "CLAUDE.md")
 )
 SHIM_SOURCE = pathlib.Path(__file__).parent / "bin" / "gh-shim.sh"
 REPO_MOUNT = "/workspace/repo"
@@ -81,6 +84,13 @@ def load_skill(name: str) -> tuple[str, str]:
     text = path.read_text(encoding="utf-8")
     m = re.search(r"^name:\s*(.+)$", text, re.MULTILINE)
     return (m.group(1).strip() if m else name), text
+
+
+def load_repo_guidance() -> str:
+    """Return CLAUDE.md content for the agent's AGENTS.md slot."""
+    if not REPO_GUIDANCE.is_file():
+        return ""
+    return REPO_GUIDANCE.read_text(encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- #
@@ -167,6 +177,7 @@ def build_environment(
     clone_url: str,
     skill_name: str,
     skill_text: str,
+    repo_guidance: str,
     gh_token: str,
     private: bool,
     enable_gh: bool,
@@ -198,6 +209,14 @@ def build_environment(
             "content": skill_text,
         },
     ]
+    if repo_guidance:
+        sources.append(
+            {
+                "type": "inline",
+                "target": "AGENTS.md",
+                "content": repo_guidance,
+            }
+        )
 
     if enable_gh:
         allowlist.append(
@@ -256,6 +275,10 @@ def build_prompt(
         f"   git -C {REPO_MOUNT} checkout --detach FETCH_HEAD\n"
         f"(Authentication, if needed, is injected automatically; never add "
         f"credentials.)\n"
+    )
+    parts.append(
+        "The repository's CLAUDE.md guidance is provided to you as AGENTS.md. "
+        "Read and follow it before reviewing the diff.\n"
     )
     if enable_gh:
         parts.append(
@@ -496,6 +519,7 @@ def main() -> int:
 
     pr_number = resolve_pr_number()
     skill_title, skill_text = load_skill(skill_name)
+    repo_guidance = load_repo_guidance()
     gh = GitHub(api_url, repo, gh_token)
 
     print(f"Fetching PR #{pr_number} of {repo} …")
@@ -514,6 +538,7 @@ def main() -> int:
         clone_url=f"{server_url}/{repo}.git",
         skill_name=skill_name,
         skill_text=skill_text,
+        repo_guidance=repo_guidance,
         gh_token=gh_token,
         private=private,
         enable_gh=enable_gh,
