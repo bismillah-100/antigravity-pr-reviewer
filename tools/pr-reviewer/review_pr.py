@@ -37,8 +37,9 @@ import json
 import os
 import pathlib
 import re
+import signal
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from google import genai
 from google.genai import types
@@ -145,12 +146,34 @@ def _extract_text(interaction: Any) -> str:
     return str(interaction)
 
 
+def _find_embedded_json_object(raw: str) -> tuple[dict[str, Any], int] | None:
+    """Recover a complete findings JSON object when earlier draft text precedes it."""
+    decoder = json.JSONDecoder()
+    # Check candidate starts from the end? No: the outer {"summary": ...} is
+    # usually after a truncated draft, so check from earliest {"summary"/"findings"
+    # and verify it is a full dict with expected schema keys.
+    pos = 0
+    while True:
+        idx = raw.find("{", pos)
+        if idx == -1:
+            return None
+        if idx > 0:
+            try:
+                obj, _ = decoder.raw_decode(raw, idx)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(obj, dict) and ("summary" in obj or "findings" in obj):
+                    return obj, idx
+        pos = idx + 1
+
+
 def _parse_json(raw: str) -> dict[str, Any]:
     """
     Parse the agent reply into a findings dict.
 
-    Tolerates ```json fences and invalid backslash escapes (regex/code echoed
-    into strings).
+    Tolerates ```json fences, invalid backslash escapes (regex/code echoed
+    into strings), and a truncated draft emitted before a restarted JSON object.
     """
     raw = raw.strip()
     fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
@@ -164,7 +187,31 @@ def _parse_json(raw: str) -> dict[str, Any]:
         data = json.loads(raw)
     except json.JSONDecodeError:
         repaired = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw)
-        data = json.loads(repaired)
+        try:
+            data = json.loads(repaired)
+        except json.JSONDecodeError as exc:
+            try:
+                data, _ = json.JSONDecoder().raw_decode(repaired)
+            except json.JSONDecodeError:
+                recovered = _find_embedded_json_object(repaired)
+                if recovered is not None:
+                    data, offset = recovered
+                    print(
+                        f"ℹ️  Recovered JSON object at pos {offset}/{len(repaired)} "
+                        f"(ignored preceding draft/text).",
+                        file=sys.stderr,
+                    )
+                else:
+                    start = max(0, exc.pos - 120)
+                    end = min(len(repaired), exc.pos + 120)
+                    print(
+                        f"⚠️  JSON parse failed at pos {exc.pos}/{len(repaired)}; "
+                        f"context: {repaired[start:end]!r}",
+                        file=sys.stderr,
+                    )
+                    raise
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object from agent, got {type(data).__name__}")
     data.setdefault("summary", "")
     data.setdefault("findings", [])
     return data
@@ -323,7 +370,42 @@ def _is_connection_error(exc: Exception) -> bool:
     )
 
 
-def _run_streaming(client: genai.Client, **kwargs: Any) -> tuple[str, Any]:
+def _is_resumable_state_error(exc: Exception) -> bool:
+    """Return True only for errors indicating a missing/expired prior state."""
+    s = f"{type(exc).__name__}: {exc}".lower()
+    has_state_token = any(k in s for k in ("interaction", "environment"))
+    has_terminal_reason = any(
+        k in s for k in ("404", "not found", "expired", "invalid_argument", "400")
+    )
+    return has_state_token and has_terminal_reason
+
+
+def _cleanup_interaction(client: genai.Client, interaction_id: str | None) -> None:
+    """Best-effort cancel + delete so aborted runs don't stay stuck at -1."""
+    if not interaction_id:
+        return
+    print(f"🧹 Cleaning up interaction {interaction_id} …", file=sys.stderr)
+    try:
+        client.interactions.cancel(id=interaction_id)
+    except Exception as exc:
+        print(
+            f"⚠️  could not cancel interaction {interaction_id}: {exc}",
+            file=sys.stderr,
+        )
+    try:
+        client.interactions.delete(id=interaction_id)
+    except Exception as exc:
+        print(
+            f"⚠️  could not delete interaction {interaction_id}: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _run_streaming(
+    client: genai.Client,
+    on_interaction_id: Callable[[str], None] | None = None,
+    **kwargs: Any,
+) -> tuple[str, Any]:
     """
     Create the interaction with stream=True and consume the events.
 
@@ -336,6 +418,7 @@ def _run_streaming(client: genai.Client, **kwargs: Any) -> tuple[str, Any]:
     """
     chunks: list[str] = []
     final: Any = None
+    seen_id: str | None = None
     for event in client.interactions.create(stream=True, **kwargs):
         delta = getattr(event, "delta", None)
         text = getattr(delta, "text", None) if delta is not None else None
@@ -344,6 +427,11 @@ def _run_streaming(client: genai.Client, **kwargs: Any) -> tuple[str, Any]:
         interaction = getattr(event, "interaction", None)
         if interaction is not None:
             final = interaction
+            iid = getattr(interaction, "id", None)
+            if iid and iid != seen_id:
+                seen_id = iid
+                if on_interaction_id is not None:
+                    on_interaction_id(iid)
     return "".join(chunks), final
 
 
@@ -357,7 +445,7 @@ def run_review(
     enable_gh: bool,
 ) -> tuple[dict[str, Any], str | None, str | None, str]:
     """
-    Run the review with a resume cascade.
+    Run the review with fail-fast protection against overlapping AI Studio logs.
 
     Attempts, in order:
       1. Reuse the previous sandbox AND conversation (only when the sandbox
@@ -366,9 +454,11 @@ def run_review(
       2. Fresh sandbox, resumed conversation (previous_interaction_id).
       3. Fresh sandbox, cold start.
 
-    Each attempt is retried once when it fails with a connection-level error
-    (dropped connection, timeout): those are transport hiccups, worth one more
-    try before falling back to the next mode.
+    Connection/timeout errors fail fast instead of retrying or falling back,
+    because AI Studio deadlocks when two concurrent requests stay at status -1.
+    Only explicit missing/expired prior-state errors fall back to the next mode.
+    On error or SIGTERM, any captured interaction_id is cancelled and deleted
+    on a best-effort basis.
 
     Returns (findings, environment_id, interaction_id, mode).
     """
@@ -387,15 +477,27 @@ def run_review(
         )
     attempts.append(("cold start", environment, None))
 
+    active_id: list[str | None] = [None]
+    completed = False
+
+    def _on_interaction_id(iid: str) -> None:
+        active_id[0] = iid
+        print(f"Interaction started: {iid}", flush=True)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
     last_exc: Exception | None = None
-    for mode, env, prev_id in attempts:
-        for attempt_try in (1, 2):
+    try:
+        for idx, (mode, env, prev_id) in enumerate(attempts):
             try:
                 kwargs: dict[str, Any] = {}
                 if prev_id:
                     kwargs["previous_interaction_id"] = prev_id
                 text, interaction = _run_streaming(
                     client,
+                    on_interaction_id=_on_interaction_id,
                     agent=BASE_AGENT,
                     system_instruction=system_instruction,
                     input=prompt,
@@ -403,6 +505,9 @@ def run_review(
                     **kwargs,
                 )
                 raw = text or _extract_text(interaction)
+                # Stream finished cleanly; never cancel/delete a completed interaction
+                # if local JSON parsing fails afterwards.
+                completed = True
                 result = _parse_json(raw)
                 return (
                     result,
@@ -412,12 +517,26 @@ def run_review(
                 )
             except Exception as exc:
                 last_exc = exc
-                print(f"⚠️  attempt '{mode}' (try {attempt_try}) failed: {exc}",
-                      file=sys.stderr)
-                if attempt_try == 1 and _is_connection_error(exc):
-                    continue  # transport hiccup: one more try, same mode
-                break  # move on to the next mode
-    raise last_exc  # every attempt failed
+                print(f"⚠️  attempt '{mode}' failed: {exc}", file=sys.stderr)
+                has_next = idx + 1 < len(attempts)
+                can_fallback = (
+                    has_next
+                    and not _is_connection_error(exc)
+                    and _is_resumable_state_error(exc)
+                )
+                if not completed and active_id[0]:
+                    iid = active_id[0]
+                    active_id[0] = None
+                    _cleanup_interaction(client, iid)
+                if not can_fallback:
+                    raise
+        raise last_exc  # every attempt failed
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if not completed and active_id[0]:
+            iid = active_id[0]
+            active_id[0] = None
+            _cleanup_interaction(client, iid)
 
 
 # --------------------------------------------------------------------------- #
